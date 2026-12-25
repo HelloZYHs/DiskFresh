@@ -6,7 +6,7 @@
   "compilationOptions": {},
   "targets": {
     ".NETCoreApp,Version=v8.0": {
-      "ColdDataRefresher/1.0.0": {
+      "ColdDataRefresher/1.1.0": {
         "runtime": {
           "ColdDataRefresher.dll": {}
         }
@@ -14,7 +14,7 @@
     }
   },
   "libraries": {
-    "ColdDataRefresher/1.0.0": {
+    "ColdDataRefresher/1.1.0": {
       "type": "project",
       "serviceable": false,
       "sha512": ""

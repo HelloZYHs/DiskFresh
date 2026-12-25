@@ -6,10 +6,12 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>ColdDataRefresher</AssemblyName>
     <RootNamespace>ColdDataRefresher</RootNamespace>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.1.0</Version>
+    <FileVersion>1.1.0.0</FileVersion>
     <Product>SSD Cold Data Refresher</Product>
     <Description>安全高效的固态硬盘冷数据检测与原子刷新工具</Description>
   </PropertyGroup>

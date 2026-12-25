@@ -1,18 +1,20 @@
+using System.Buffers.Binary;
+
 namespace ColdDataRefresher.Core;
 
 /// <summary>
-/// 高性能 Slicing-by-8 IEEE 802.3 CRC32 实现，吞吐量可达 2+ GB/s，零外部依赖。
+/// 高性能 Slicing-by-8 IEEE 802.3 CRC32 实现（一维扁平查表 + BinaryPrimitives 零移位开销），零外部依赖。
 /// </summary>
 public sealed class FastCrc32
 {
     private const uint Polynomial = 0xEDB88320u;
-    private static readonly uint[,] Tables = BuildTables();
+    private static readonly uint[] Tables = BuildTables();
 
     private uint _crc = 0xFFFFFFFFu;
 
-    private static uint[,] BuildTables()
+    private static uint[] BuildTables()
     {
-        var tables = new uint[8, 256];
+        var tables = new uint[8 * 256];
         for (uint i = 0; i < 256; i++)
         {
             uint c = i;
@@ -20,15 +22,17 @@ public sealed class FastCrc32
             {
                 c = (c & 1) != 0 ? (Polynomial ^ (c >> 1)) : (c >> 1);
             }
-            tables[0, i] = c;
+            tables[i] = c;
         }
 
         for (int t = 1; t < 8; t++)
         {
+            int prevOffset = (t - 1) * 256;
+            int currOffset = t * 256;
             for (int i = 0; i < 256; i++)
             {
-                uint prev = tables[t - 1, i];
-                tables[t, i] = (prev >> 8) ^ tables[0, prev & 0xFF];
+                uint prev = tables[prevOffset + i];
+                tables[currOffset + i] = (prev >> 8) ^ tables[prev & 0xFF];
             }
         }
         return tables;
@@ -37,29 +41,30 @@ public sealed class FastCrc32
     public void Append(ReadOnlySpan<byte> data)
     {
         uint crc = _crc;
+        uint[] tbl = Tables;
         int i = 0;
         int len = data.Length;
 
         while (i + 8 <= len)
         {
-            uint d0 = (uint)(data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24));
-            uint d1 = (uint)(data[i + 4] | (data[i + 5] << 8) | (data[i + 6] << 16) | (data[i + 7] << 24));
+            uint d0 = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(i, 4));
+            uint d1 = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(i + 4, 4));
 
             crc ^= d0;
-            crc = Tables[7, crc & 0xFF]
-                ^ Tables[6, (crc >> 8) & 0xFF]
-                ^ Tables[5, (crc >> 16) & 0xFF]
-                ^ Tables[4, (crc >> 24) & 0xFF]
-                ^ Tables[3, d1 & 0xFF]
-                ^ Tables[2, (d1 >> 8) & 0xFF]
-                ^ Tables[1, (d1 >> 16) & 0xFF]
-                ^ Tables[0, (d1 >> 24) & 0xFF];
+            crc = tbl[(7 * 256) + (int)(crc & 0xFF)]
+                ^ tbl[(6 * 256) + (int)((crc >> 8) & 0xFF)]
+                ^ tbl[(5 * 256) + (int)((crc >> 16) & 0xFF)]
+                ^ tbl[(4 * 256) + (int)((crc >> 24) & 0xFF)]
+                ^ tbl[(3 * 256) + (int)(d1 & 0xFF)]
+                ^ tbl[(2 * 256) + (int)((d1 >> 8) & 0xFF)]
+                ^ tbl[(1 * 256) + (int)((d1 >> 16) & 0xFF)]
+                ^ tbl[(int)((d1 >> 24) & 0xFF)];
             i += 8;
         }
 
         while (i < len)
         {
-            crc = Tables[0, (crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+            crc = tbl[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
             i++;
         }
 

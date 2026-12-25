@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.CompilerServices;
 
 namespace ColdDataRefresher.Core;
@@ -19,7 +20,8 @@ public enum TimeFieldType
 public enum HashAlgorithmType
 {
     Sha256 = 0,
-    Crc32 = 1
+    Crc32 = 1,
+    XxHash64 = 2
 }
 
 public enum PostRefreshTimestampMode
@@ -54,7 +56,8 @@ public sealed class RefreshOptions
 
     public double MinFileSizeMB { get; set; } = 1.0;
     public bool SkipSystemAndHidden { get; set; } = true;
-    public bool SkipReadOnly { get; set; } = false;
+    public bool SkipReadOnly { get; set; } = true;
+    public bool SkipCompressed { get; set; } = true;
     public bool SkipAlreadyRefreshed { get; set; } = true;
 
     public bool EnableSpeedProbe { get; set; } = false;
@@ -62,13 +65,33 @@ public sealed class RefreshOptions
     public int ProbeSampleMB { get; set; } = 16;
 
     public HashAlgorithmType HashAlgorithm { get; set; } = HashAlgorithmType.Sha256;
+    public bool UseNoBufferingDirectRead { get; set; } = true;
+    public bool IgnoreAclAndMergeErrors { get; set; } = false;
+
     public PostRefreshTimestampMode PostTimestampMode { get; set; } = PostRefreshTimestampMode.KeepOriginal;
     public DateTime CustomPostLocalTime { get; set; } = DateTime.Now;
     public bool CustomTimeAlsoUpdatesCreation { get; set; } = false;
 
     public int MaxConcurrency { get; set; } = 1;
+    public double MaxWriteSpeedMBps { get; set; } = 0; // 0 = 不限速
+    public double CooldownAfterGB { get; set; } = 0;   // 0 = 不启用批间冷却
+    public int CooldownSeconds { get; set; } = 10;
+
     public long MinFreeSpaceMarginBytes { get; set; } = 256L * 1024 * 1024;
     public bool ExcludeCommonSystemDirs { get; set; } = true;
+}
+
+public sealed class VolumeSafetyInfo
+{
+    public string RootPath { get; init; } = string.Empty;
+    public bool IsNetworkPath { get; init; }
+    public DriveType DriveType { get; init; } = DriveType.Unknown;
+    public string FileSystem { get; init; } = "未知";
+    public bool IsNtfs { get; init; }
+    public bool? IsSsd { get; init; }
+    public string SummaryText { get; init; } = "未知存储";
+    public bool HasSafetyWarning { get; init; }
+    public string WarningMessage { get; init; } = string.Empty;
 }
 
 public sealed class ColdFileItem : INotifyPropertyChanged
@@ -77,6 +100,8 @@ public sealed class ColdFileItem : INotifyPropertyChanged
     private FileRefreshStatus _status = FileRefreshStatus.Pending;
     private double _readSpeedMBps;
     private double _writeSpeedMBps;
+    private double _baselineReadSpeedMBps;
+    private double _postRefreshReadSpeedMBps;
     private string _message = "待刷新";
     private DateTime _displayTime;
 
@@ -116,6 +141,18 @@ public sealed class ColdFileItem : INotifyPropertyChanged
         set { _writeSpeedMBps = value; OnPropertyChanged(); OnPropertyChanged(nameof(SpeedText)); }
     }
 
+    public double BaselineReadSpeedMBps
+    {
+        get => _baselineReadSpeedMBps;
+        set { _baselineReadSpeedMBps = value; OnPropertyChanged(); OnPropertyChanged(nameof(SpeedText)); }
+    }
+
+    public double PostRefreshReadSpeedMBps
+    {
+        get => _postRefreshReadSpeedMBps;
+        set { _postRefreshReadSpeedMBps = value; OnPropertyChanged(); OnPropertyChanged(nameof(SpeedText)); }
+    }
+
     public string Message
     {
         get => _message;
@@ -129,9 +166,20 @@ public sealed class ColdFileItem : INotifyPropertyChanged
     {
         get
         {
-            if (ReadSpeedMBps <= 0 && WriteSpeedMBps <= 0) return "-";
-            if (WriteSpeedMBps > 0) return $"读 {ReadSpeedMBps:F0} / 写 {WriteSpeedMBps:F0} MB/s";
-            return $"读 {ReadSpeedMBps:F0} MB/s";
+            if (BaselineReadSpeedMBps > 0 && PostRefreshReadSpeedMBps > 0)
+            {
+                double ratio = PostRefreshReadSpeedMBps / Math.Max(BaselineReadSpeedMBps, 0.1);
+                return $"{BaselineReadSpeedMBps:F0} → {PostRefreshReadSpeedMBps:F0} MB/s ({ratio:F1}x)";
+            }
+            if (PostRefreshReadSpeedMBps > 0)
+                return $"刷新后读 {PostRefreshReadSpeedMBps:F0} MB/s";
+            if (WriteSpeedMBps > 0)
+                return $"读 {ReadSpeedMBps:F0} / 写 {WriteSpeedMBps:F0} MB/s";
+            if (BaselineReadSpeedMBps > 0)
+                return $"直读 {BaselineReadSpeedMBps:F0} MB/s";
+            if (ReadSpeedMBps > 0)
+                return $"读 {ReadSpeedMBps:F0} MB/s";
+            return "-";
         }
     }
 
@@ -178,6 +226,8 @@ public sealed class ProgressSnapshot
     public int FailedFiles { get; init; }
     public long TotalBytes { get; init; }
     public long ProcessedBytes { get; init; }
+    public long ActualWrittenBytes { get; init; }
+    public long SkippedBytes { get; init; }
     public double CurrentFilePercent { get; init; }
     public string CurrentFileName { get; init; } = string.Empty;
     public double InstantSpeedMBps { get; init; }
@@ -188,8 +238,26 @@ public sealed class ProgressSnapshot
 public sealed class RecoveryReport
 {
     public int RestoredBackups { get; set; }
+    public int PreservedSuspiciousBackups { get; set; }
     public int DeletedTempFiles { get; set; }
     public int DeletedBackupFiles { get; set; }
+    public int DeletedMetaFiles { get; set; }
     public int Errors { get; set; }
     public List<string> Details { get; } = [];
+}
+
+public sealed class ReadOnlyBenchmarkSummary
+{
+    public int TestedFiles { get; set; }
+    public int DirectReadFiles { get; set; }
+    public int SlowFiles { get; set; }
+    public int ErrorFiles { get; set; }
+    public long TotalBytesRead { get; set; }
+    public double AverageSpeedMBps { get; set; }
+    public double MinSpeedMBps { get; set; }
+    public double MaxSpeedMBps { get; set; }
+    public int ComparedFiles { get; set; }
+    public double AvgBeforeSpeedMBps { get; set; }
+    public double AvgAfterSpeedMBps { get; set; }
+    public TimeSpan Elapsed { get; set; }
 }
