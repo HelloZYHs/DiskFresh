@@ -1,0 +1,71 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish self-contained single-file win-x64
+        shell: pwsh
+        run: |
+          dotnet publish ColdDataRefresher.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o publish/win-x64
+
+          $tag = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $exeName = "ColdDataRefresher-$tag-win-x64-standalone.exe"
+          $outExe = "dist/$exeName"
+          Copy-Item "publish/win-x64/ColdDataRefresher.exe" $outExe
+          $hash = (Get-FileHash $outExe -Algorithm SHA256).Hash
+          "$hash  $exeName" | Set-Content -Encoding UTF8 "dist/SHA256SUMS.txt"
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $exeName = "ColdDataRefresher-$tag-win-x64-standalone.exe"
+          $notesTemplate = @'
+          ## ColdDataRefresher __TAG__ — SSD 冷数据安全刷新工具
+
+          ### 下载说明
+          - **__EXE__**：无依赖独立单文件版（支持 Windows 10/11 64 位，免安装 .NET 8 运行库，下载双击即可运行）。
+          - **SHA256SUMS.txt**：发布包 SHA-256 校验值。
+
+          ### 核心更新
+          - **物理直读校验与测速**：通过 `FILE_FLAG_NO_BUFFERING` 绕过系统内存页缓存，确保回读校验与测速直达物理 SSD。
+          - **多层防丢数据与断电恢复**：全程持只读防写锁、核对 `ChangeTime`、微秒窗口 `ReplaceFileW`（含 Error 1177 回滚）、Fail-Closed `.cdrbak` 事后核验、蓝屏重启后物理直读 SHA-256 逐字节比对。
+          - **特殊文件与长路径防护**：自动跳过硬链接/稀疏/EFS 加密/NTFS 压缩/云端占位文件；支持超长文件名（`.cdrmeta` 侧车）与 `longPathAware`。
+          - **只读测速验证模式（零写入）**：支持采样/全文件直读测速，并自动展示刷新前后速度对比与提升倍率。
+          - **高吞吐与 SSD 保护**：双缓冲流水线并行哈希、`FileSystemEnumerable` 极速扫描、百万文件盘 0 秒启动、XXH64 极速校验、SSD/文件系统检测、写入限速与多并发全局温控冷却、卷级互斥锁、外置盘掉盘熔断与安全关窗。
+          '@
+          $notes = $notesTemplate.Replace('__TAG__', $tag).Replace('__EXE__', $exeName)
+          $notesPath = "dist/RELEASE_NOTES.md"
+          $notes | Set-Content -Encoding UTF8 $notesPath
+          gh release create $tag "dist/$exeName" "dist/SHA256SUMS.txt" --title "ColdDataRefresher $tag" --notes-file $notesPath --verify-tag
