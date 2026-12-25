@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyDescriptionAttribute("安全高效的固态硬盘冷数据检测与原子刷新工具")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.1.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.1.0+fca3cb061eb1da10632f3b26f2a0341885f2b8d8")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.1.0+b0e212f8be04d504a6c35e3a0634c5b14fb0392e")]
 [assembly: System.Reflection.AssemblyProductAttribute("SSD Cold Data Refresher")]
 [assembly: System.Reflection.AssemblyTitleAttribute("ColdDataRefresher")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.1.0.0")]

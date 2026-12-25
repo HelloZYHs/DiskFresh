@@ -474,6 +474,171 @@ public static class Win32SafeFile
     }
 
     /// <summary>
+    /// 双缓冲 Ping-Pong 流水线物理直读（FILE_FLAG_NO_BUFFERING）：
+    /// 磁盘读取块 N+1 到缓冲 B 的同时，后台单线程顺序消费缓冲 A（如计算 SHA-256），
+    /// 严格保序、零数据竞争，并在 finally 中强制等待后台任务完全退出后再释放非托管对齐内存。
+    /// </summary>
+    public static unsafe long ReadDirectFromDiskPipelined(
+        string filePath,
+        int chunkSize,
+        Action<nint, int> onUnmanagedChunk,
+        Action<byte[], int> onManagedFallbackChunk,
+        bool preferNoBuffering,
+        out bool usedNoBuffering,
+        CancellationToken ct,
+        Action? beforeNextRead = null)
+    {
+        usedNoBuffering = false;
+        string extPath = ToExtendedPath(filePath);
+
+        if (preferNoBuffering)
+        {
+            uint alignment = GetSectorAlignment(filePath);
+            using var handle = CreateFileW(
+                extPath,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
+                IntPtr.Zero);
+
+            if (!handle.IsInvalid)
+            {
+                AlignedBuffer? bufA = null;
+                AlignedBuffer? bufB = null;
+                Task? pendingTask = null;
+
+                try
+                {
+                    bufA = new AlignedBuffer(chunkSize, alignment);
+                    bufB = new AlignedBuffer(chunkSize, alignment);
+
+                    AlignedBuffer active = bufA;
+                    AlignedBuffer standby = bufB;
+
+                    long totalRead = 0;
+                    bool firstChunk = true;
+                    bool fallbackNeeded = false;
+
+                    while (true)
+                    {
+                        beforeNextRead?.Invoke();
+                        ct.ThrowIfCancellationRequested();
+                        bool ok = ReadFile(handle, active.Pointer, (uint)active.Length, out uint bytesRead, IntPtr.Zero);
+                        if (!ok)
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            if (firstChunk && err == ERROR_INVALID_PARAMETER)
+                            {
+                                fallbackNeeded = true;
+                                break;
+                            }
+                            throw new Win32Exception(err, $"无缓冲直读失败 (Win32 Error {err})");
+                        }
+
+                        firstChunk = false;
+                        if (bytesRead == 0) break;
+
+                        totalRead += bytesRead;
+
+                        // 等待上一块消费完毕，确保严格保序且 standby 缓冲可安全复用
+                        if (pendingTask is not null)
+                        {
+                            pendingTask.GetAwaiter().GetResult();
+                            pendingTask = null;
+                        }
+
+                        nint ptrToProcess = (nint)active.Pointer;
+                        int lenToProcess = (int)bytesRead;
+                        pendingTask = Task.Run(() => onUnmanagedChunk(ptrToProcess, lenToProcess));
+
+                        // 交换双缓冲：下一轮 ReadFile 写入另一块独立内存，与后台只读消费完全隔离
+                        (active, standby) = (standby, active);
+                    }
+
+                    // 合流等待最后一块消费完成（并传播任何异常）
+                    if (pendingTask is not null)
+                    {
+                        pendingTask.GetAwaiter().GetResult();
+                        pendingTask = null;
+                    }
+
+                    if (!fallbackNeeded)
+                    {
+                        usedNoBuffering = true;
+                        return totalRead;
+                    }
+                }
+                finally
+                {
+                    // 安全铁律：无论正常/异常/取消，必须先等后台任务 100% 退出，再释放非托管对齐内存！
+                    if (pendingTask is not null)
+                    {
+                        try { pendingTask.GetAwaiter().GetResult(); } catch { }
+                    }
+                    bufA?.Dispose();
+                    bufB?.Dispose();
+                }
+            }
+        }
+
+        // 回退到双缓冲普通顺序流读取
+        using var fs = new FileStream(extPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan);
+        byte[]? mBufA = null;
+        byte[]? mBufB = null;
+        Task? mPendingTask = null;
+        try
+        {
+            mBufA = System.Buffers.ArrayPool<byte>.Shared.Rent(chunkSize);
+            mBufB = System.Buffers.ArrayPool<byte>.Shared.Rent(chunkSize);
+            byte[] active = mBufA;
+            byte[] standby = mBufB;
+            int readLen = Math.Min(chunkSize, Math.Min(mBufA.Length, mBufB.Length));
+            long totalRead = 0;
+
+            int n;
+            while (true)
+            {
+                beforeNextRead?.Invoke();
+                ct.ThrowIfCancellationRequested();
+                n = fs.Read(active, 0, readLen);
+                if (n <= 0) break;
+                totalRead += n;
+
+                if (mPendingTask is not null)
+                {
+                    mPendingTask.GetAwaiter().GetResult();
+                    mPendingTask = null;
+                }
+
+                byte[] bufToProcess = active;
+                int lenToProcess = n;
+                mPendingTask = Task.Run(() => onManagedFallbackChunk(bufToProcess, lenToProcess));
+
+                (active, standby) = (standby, active);
+            }
+
+            if (mPendingTask is not null)
+            {
+                mPendingTask.GetAwaiter().GetResult();
+                mPendingTask = null;
+            }
+
+            return totalRead;
+        }
+        finally
+        {
+            if (mPendingTask is not null)
+            {
+                try { mPendingTask.GetAwaiter().GetResult(); } catch { }
+            }
+            if (mBufA is not null) System.Buffers.ArrayPool<byte>.Shared.Return(mBufA);
+            if (mBufB is not null) System.Buffers.ArrayPool<byte>.Shared.Return(mBufB);
+        }
+    }
+
+    /// <summary>
     /// 绕过系统页缓存（FILE_FLAG_NO_BUFFERING）物理直读文件并计算完整 SHA-256 哈希，用于崩溃恢复阶段的逐字节完整性核验。
     /// </summary>
     public static string ComputeSha256Direct(string filePath, CancellationToken ct, out long bytesRead, out bool usedNoBuffering)

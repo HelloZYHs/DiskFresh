@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Enumeration;
 using System.Text;
 
 namespace ColdDataRefresher.Core;
@@ -15,6 +16,56 @@ public static class RecoveryManager
 {
     private const string LongNamePrefix = "._cdr_long.";
     private const int SafeInlineFileNameMaxLen = 220;
+
+    private readonly record struct DirEntry(string FullPath, bool IsDirectory, FileAttributes Attributes);
+
+    /// <summary>
+    /// 精准处理已知残留文件列表（由 ScanAsync 扫描时零开销收集），避免在百万文件大盘上启动刷新前重复遍历整个磁盘！
+    /// </summary>
+    public static RecoveryReport RecoverSpecificFiles(
+        IEnumerable<string> artifactPaths,
+        Action<string>? log = null,
+        CancellationToken ct = default)
+    {
+        var report = new RecoveryReport();
+        var tempFiles = new List<string>();
+        var backupFiles = new List<string>();
+        var metaFiles = new List<string>();
+
+        foreach (string raw in artifactPaths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string ext = Win32SafeFile.ToExtendedPath(raw);
+            if (!File.Exists(ext)) continue;
+
+            if (ext.EndsWith(Win32SafeFile.TempSuffix, StringComparison.OrdinalIgnoreCase))
+                tempFiles.Add(ext);
+            else if (ext.EndsWith(Win32SafeFile.BackupSuffix, StringComparison.OrdinalIgnoreCase))
+                backupFiles.Add(ext);
+            else if (ext.EndsWith(Win32SafeFile.MetaSuffix, StringComparison.OrdinalIgnoreCase))
+                metaFiles.Add(ext);
+        }
+
+        foreach (string extTemp in tempFiles)
+        {
+            ct.ThrowIfCancellationRequested();
+            DeleteTempArtifact(extTemp, report, log);
+        }
+
+        foreach (string extBak in backupFiles)
+        {
+            ct.ThrowIfCancellationRequested();
+            HandleBackupFile(extBak, report, log, ct);
+        }
+
+        foreach (string extMeta in metaFiles)
+        {
+            ct.ThrowIfCancellationRequested();
+            DeleteOrphanMeta(extMeta, report);
+        }
+
+        return report;
+    }
 
     public static RecoveryReport RecoverAndClean(
         string rootDirectory,
@@ -35,6 +86,14 @@ public static class RecoveryManager
             ? Win32SafeFile.AcquireVolumeLock(rootDirectory)
             : null;
 
+        var enumOptions = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = false,
+            ReturnSpecialDirectories = false,
+            AttributesToSkip = 0
+        };
+
         var stack = new Stack<string>();
         stack.Push(Path.GetFullPath(rootDirectory));
 
@@ -44,93 +103,101 @@ public static class RecoveryManager
             string dir = stack.Pop();
             string extDir = Win32SafeFile.ToExtendedPath(dir);
 
-            string[] files;
+            var metaFiles = new List<string>();
+            IEnumerable<DirEntry> entries;
             try
             {
-                files = Directory.GetFiles(extDir);
+                entries = new FileSystemEnumerable<DirEntry>(
+                    extDir,
+                    (ref FileSystemEntry e) => new DirEntry(e.ToFullPath(), e.IsDirectory, e.Attributes),
+                    enumOptions);
             }
             catch
             {
                 continue;
             }
 
-            var metaFiles = new List<string>();
-
-            foreach (string file in files)
+            try
             {
-                ct.ThrowIfCancellationRequested();
+                foreach (var entry in entries)
+                {
+                    ct.ThrowIfCancellationRequested();
 
-                if (file.EndsWith(Win32SafeFile.TempSuffix, StringComparison.OrdinalIgnoreCase))
-                {
-                    // .cdrtmp 永远是未完成替换的临时副本，直接安全删除
-                    try
+                    if (entry.IsDirectory)
                     {
-                        ClearReadOnlyIfNeeded(file);
-                        File.Delete(file);
-                        report.DeletedTempFiles++;
-                        string msg = $"[清理临时文件] {StripExtendedPrefix(file)}";
-                        report.Details.Add(msg);
-                        log?.Invoke(msg);
+                        if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        string cleanSub = StripExtendedPrefix(entry.FullPath);
+                        string dirName = Path.GetFileName(cleanSub);
+                        if (excludeCommonSystemDirs && Win32SafeFile.DefaultExcludedDirNames.Contains(dirName))
+                            continue;
+                        stack.Push(cleanSub);
+                        continue;
                     }
-                    catch (Exception ex)
+
+                    string file = entry.FullPath;
+                    if (file.EndsWith(Win32SafeFile.TempSuffix, StringComparison.OrdinalIgnoreCase))
                     {
-                        report.Errors++;
-                        string msg = $"[清理失败] {StripExtendedPrefix(file)}: {ex.Message}";
-                        report.Details.Add(msg);
-                        log?.Invoke(msg);
+                        DeleteTempArtifact(file, report, log);
                     }
-                }
-                else if (file.EndsWith(Win32SafeFile.BackupSuffix, StringComparison.OrdinalIgnoreCase))
-                {
-                    HandleBackupFile(file, report, log, ct);
-                }
-                else if (file.EndsWith(Win32SafeFile.MetaSuffix, StringComparison.OrdinalIgnoreCase))
-                {
-                    metaFiles.Add(file);
+                    else if (file.EndsWith(Win32SafeFile.BackupSuffix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        HandleBackupFile(file, report, log, ct);
+                    }
+                    else if (file.EndsWith(Win32SafeFile.MetaSuffix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        metaFiles.Add(file);
+                    }
                 }
             }
+            catch
+            {
+                // 跳过无权限目录
+            }
 
-            // 清理已不再有对应 .cdrtmp / .cdrbak 的孤立 .cdrmeta 文件
             foreach (string meta in metaFiles)
             {
                 ct.ThrowIfCancellationRequested();
-                string prefix = meta[..^Win32SafeFile.MetaSuffix.Length];
-                if (!File.Exists(prefix + Win32SafeFile.TempSuffix) &&
-                    !File.Exists(prefix + Win32SafeFile.BackupSuffix))
-                {
-                    try
-                    {
-                        ClearReadOnlyIfNeeded(meta);
-                        File.Delete(meta);
-                        report.DeletedMetaFiles++;
-                    }
-                    catch { }
-                }
+                DeleteOrphanMeta(meta, report);
             }
-
-            try
-            {
-                foreach (string subDir in Directory.GetDirectories(extDir))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    string cleanSubDir = StripExtendedPrefix(subDir);
-                    string dirName = Path.GetFileName(cleanSubDir);
-                    if (excludeCommonSystemDirs && Win32SafeFile.DefaultExcludedDirNames.Contains(dirName))
-                        continue;
-
-                    try
-                    {
-                        var attrs = File.GetAttributes(subDir);
-                        if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
-                        stack.Push(cleanSubDir);
-                    }
-                    catch { }
-                }
-            }
-            catch { }
         }
 
         return report;
+    }
+
+    private static void DeleteTempArtifact(string extTempFile, RecoveryReport report, Action<string>? log)
+    {
+        try
+        {
+            ClearReadOnlyIfNeeded(extTempFile);
+            File.Delete(extTempFile);
+            report.DeletedTempFiles++;
+            string msg = $"[清理临时文件] {StripExtendedPrefix(extTempFile)}";
+            report.Details.Add(msg);
+            log?.Invoke(msg);
+        }
+        catch (Exception ex)
+        {
+            report.Errors++;
+            string msg = $"[清理失败] {StripExtendedPrefix(extTempFile)}: {ex.Message}";
+            report.Details.Add(msg);
+            log?.Invoke(msg);
+        }
+    }
+
+    private static void DeleteOrphanMeta(string extMeta, RecoveryReport report)
+    {
+        string prefix = extMeta[..^Win32SafeFile.MetaSuffix.Length];
+        if (!File.Exists(prefix + Win32SafeFile.TempSuffix) &&
+            !File.Exists(prefix + Win32SafeFile.BackupSuffix))
+        {
+            try
+            {
+                ClearReadOnlyIfNeeded(extMeta);
+                File.Delete(extMeta);
+                report.DeletedMetaFiles++;
+            }
+            catch { }
+        }
     }
 
     private static void HandleBackupFile(string extBackupFile, RecoveryReport report, Action<string>? log, CancellationToken ct)
@@ -142,7 +209,6 @@ public static class RecoveryManager
         {
             if (originalPath is null)
             {
-                // 无法解析原文件名的备份绝不盲目删除，保留并告警
                 report.PreservedSuspiciousBackups++;
                 string msg = $"[安全保留备份] 无法确认对应原文件路径，已保留备份供人工核查：{displayBackup}";
                 report.Details.Add(msg);
@@ -154,7 +220,6 @@ public static class RecoveryManager
 
             if (!File.Exists(extOriginal))
             {
-                // 极端异常情况：原路径缺失但备份完好 -> 自动恢复！
                 File.Move(extBackupFile, extOriginal);
                 TryDeleteQuietly(extMetaPath);
                 report.RestoredBackups++;
@@ -164,8 +229,6 @@ public static class RecoveryManager
                 return;
             }
 
-            // 原路径与 .cdrbak 同时存在（通常发生在 ReplaceFileW 后删备份前的蓝屏/断电瞬间）：
-            // 1. 先检查体积必须完全一致（正常冷数据刷新绝不改变文件大小）
             long origLen = new FileInfo(extOriginal).Length;
             long bakLen = new FileInfo(extBackupFile).Length;
             if (origLen != bakLen || (origLen == 0 && bakLen > 0))
@@ -177,7 +240,6 @@ public static class RecoveryManager
                 return;
             }
 
-            // 2. 物理直读逐字节 SHA-256 比对：只有原文件与备份内容 100% 一致，才证明新文件未受损并可安全删除 .cdrbak！
             string origHash = Win32SafeFile.ComputeSha256Direct(originalPath, ct, out long origRead, out _);
             string bakHash = Win32SafeFile.ComputeSha256Direct(displayBackup, ct, out long bakRead, out _);
             if (origRead != bakRead || !string.Equals(origHash, bakHash, StringComparison.OrdinalIgnoreCase))
@@ -189,7 +251,6 @@ public static class RecoveryManager
                 return;
             }
 
-            // 经物理直读 SHA-256 确认原文件 100% 完好无损 -> 安全删除旧备份及伴随元数据
             ClearReadOnlyIfNeeded(extBackupFile);
             File.Delete(extBackupFile);
             TryDeleteQuietly(extMetaPath);
@@ -211,9 +272,6 @@ public static class RecoveryManager
         }
     }
 
-    /// <summary>
-    /// 为目标文件生成同目录临时文件/备份文件路径；若原文件名超过 220 字符，自动使用短名 + .cdrmeta 侧车文件避免触碰 NTFS 255 字符上限。
-    /// </summary>
     public static SiblingArtifactPaths BuildSiblingPaths(string originalFilePath, string token)
     {
         string dir = Path.GetDirectoryName(originalFilePath) ?? throw new InvalidOperationException("无法获取父目录");
@@ -233,9 +291,6 @@ public static class RecoveryManager
             Path.Combine(dir, $"{LongNamePrefix}{token}{Win32SafeFile.MetaSuffix}"));
     }
 
-    /// <summary>
-    /// 写入并刷盘超长文件名的原文件名映射侧车文件 (.cdrmeta)。
-    /// </summary>
     public static void WriteLongNameMetaFile(string metaPath, string originalFileName)
     {
         string extMeta = Win32SafeFile.ToExtendedPath(metaPath);
@@ -271,7 +326,6 @@ public static class RecoveryManager
         if (dir is null || !name.StartsWith('.') || !name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
             return null;
 
-        // 1. 超长文件名侧车映射模式：._cdr_long.{token}{suffix}
         if (name.StartsWith(LongNamePrefix, StringComparison.OrdinalIgnoreCase))
         {
             string token = name.Substring(LongNamePrefix.Length, name.Length - LongNamePrefix.Length - suffix.Length);
@@ -294,7 +348,6 @@ public static class RecoveryManager
             }
         }
 
-        // 2. 常规内联文件名模式：.{原文件名}.{12位或32位hex}{suffix}
         string body = name.Substring(1, name.Length - 1 - suffix.Length);
         int lastDot = body.LastIndexOf('.');
         if (lastDot <= 0) return null;

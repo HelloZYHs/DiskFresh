@@ -14,12 +14,13 @@ public partial class MainWindow : Window
 {
     private readonly ProgressStore _progressStore;
     private readonly ColdDataEngine _engine;
-    private readonly ObservableCollection<ColdFileItem> _files = [];
+    private ObservableCollection<ColdFileItem> _files = [];
     private readonly ManualResetEventSlim _pauseEvent = new(true);
 
     private CancellationTokenSource? _cts;
     private Task? _activeTask;
     private string? _lastScannedDirectory;
+    private List<string>? _lastScanArtifacts;
     private bool _isBusy;
     private bool _isPaused;
     private bool _isClosingGracefully;
@@ -271,7 +272,7 @@ public partial class MainWindow : Window
     {
         if (TimeSpan.TryParse(timeText, out TimeSpan ts) && ts >= TimeSpan.Zero && ts < TimeSpan.FromDays(1))
         {
-            result = date.Date.Add(ts);
+            result = DateTime.SpecifyKind(date.Date.Add(ts), DateTimeKind.Local);
             return true;
         }
         result = default;
@@ -285,13 +286,16 @@ public partial class MainWindow : Window
 
         UpdateDriveInfoBadge(options.TargetDirectory);
         SetBusyState(true, isScanning: true);
-        _files.Clear();
+        _files = [];
+        DgFiles.ItemsSource = _files;
         _lastScannedDirectory = null;
+        _lastScanArtifacts = null;
         PbOverall.IsIndeterminate = true;
-        TxtStatusHeadline.Text = "正在扫描目录...";
+        TxtStatusHeadline.Text = "正在高速扫描目录...";
         AppendLog($"开始扫描：{options.TargetDirectory}");
 
         _cts = new CancellationTokenSource();
+        var detectedArtifacts = new List<string>();
         try
         {
             var scanTask = _engine.ScanAsync(
@@ -304,21 +308,29 @@ public partial class MainWindow : Window
                     });
                 },
                 log: AppendLog,
-                ct: _cts.Token);
+                ct: _cts.Token,
+                detectedArtifacts: detectedArtifacts);
 
             _activeTask = scanTask;
             var found = await scanTask;
 
-            foreach (var f in found) _files.Add(f);
+            // 一次性批量替换 ObservableCollection，万级/十万级文件瞬间渲染零卡顿
+            _files = new ObservableCollection<ColdFileItem>(found);
+            DgFiles.ItemsSource = _files;
             _lastScannedDirectory = NormalizeDir(options.TargetDirectory);
+            _lastScanArtifacts = detectedArtifacts;
 
             int pendingCount = found.Count(x => x.IsSelected && x.Status == FileRefreshStatus.Pending);
             long pendingBytes = found.Where(x => x.IsSelected && x.Status == FileRefreshStatus.Pending).Sum(x => x.SizeBytes);
 
+            string artifactHint = detectedArtifacts.Count > 0
+                ? $"（另检测到 {detectedArtifacts.Count} 个残留临时/备份文件，刷新前将自动精准处理）"
+                : string.Empty;
+
             TxtListSummary.Text = $"共 {found.Count} 个文件，待刷新 {pendingCount} 个（{ColdFileItem.FormatBytes(pendingBytes)}）";
-            TxtStatusHeadline.Text = $"扫描完成：发现 {pendingCount} 个待刷新冷数据文件（{ColdFileItem.FormatBytes(pendingBytes)}），可先点“只读测速(零写入)”验证读速";
+            TxtStatusHeadline.Text = $"扫描完成：发现 {pendingCount} 个待刷新冷数据文件（{ColdFileItem.FormatBytes(pendingBytes)}）{artifactHint}";
             TxtStatsSummary.Text = $"待刷新: {pendingCount} | 完成: 0 | 跳过: {found.Count - pendingCount} | 失败: 0";
-            AppendLog($"扫描完成：匹配 {found.Count} 个文件，其中待刷新 {pendingCount} 个（{ColdFileItem.FormatBytes(pendingBytes)}）。");
+            AppendLog($"扫描完成：匹配 {found.Count} 个文件，其中待刷新 {pendingCount} 个（{ColdFileItem.FormatBytes(pendingBytes)}）{artifactHint}。");
         }
         catch (OperationCanceledException)
         {
@@ -472,6 +484,7 @@ public partial class MainWindow : Window
 
         try
         {
+            var preScanned = _lastScanArtifacts;
             var refreshTask = _engine.RefreshAsync(
                 _files,
                 options,
@@ -491,21 +504,28 @@ public partial class MainWindow : Window
                     });
                 },
                 log: AppendLog,
-                ct: _cts.Token);
+                ct: _cts.Token,
+                preScannedArtifacts: preScanned);
 
             _activeTask = refreshTask;
             await refreshTask;
+
+            // 若本次刷新有任何失败项，下次续跑时强制执行全目录自检（设为 null），否则保持空列表继续享受 0 秒启动
+            bool hasFailures = _files.Any(x => x.Status == FileRefreshStatus.Failed);
+            _lastScanArtifacts = hasFailures ? null : [];
 
             TxtStatusHeadline.Text = "冷数据刷新任务已完成！可点击“只读测速(零写入)”复测并对比刷新前后速度。";
             AppendLog("刷新任务全部完成。");
         }
         catch (OperationCanceledException)
         {
+            _lastScanArtifacts = null; // 异常/中止后下次启动刷新重新做一次完整安全自检
             TxtStatusHeadline.Text = "已安全停止（所有已完成文件均已校验并保存断点，未完成文件未受损）";
             AppendLog("用户安全停止了刷新任务。");
         }
         catch (Exception ex)
         {
+            _lastScanArtifacts = null;
             TxtStatusHeadline.Text = "刷新过程中出现异常";
             AppendLog($"[错误] 刷新异常：{ex.Message}");
             if (!_isClosingGracefully)

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 
 namespace ColdDataRefresher.Core;
@@ -26,14 +27,24 @@ public sealed class ColdDataEngine
         _progressStore = progressStore;
     }
 
+    private readonly record struct ScanEntry(
+        string FullPath,
+        bool IsDirectory,
+        FileAttributes Attributes,
+        long Length,
+        DateTime LastWriteUtc,
+        DateTime CreationUtc);
+
     /// <summary>
-    /// 扫描目标目录，筛选出符合时间、大小与安全条件的冷数据文件列表。
+    /// 使用 .NET 8 FileSystemEnumerable 零额外系统调用高速扫描目标目录，
+    /// 同时顺手记录遇到的残留临时/备份文件（.cdrtmp/.cdrbak/.cdrmeta），供刷新启动时 0 秒精准自检。
     /// </summary>
     public Task<List<ColdFileItem>> ScanAsync(
         RefreshOptions options,
         Action<int, long, string>? onScanProgress = null,
         Action<string>? log = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        List<string>? detectedArtifacts = null)
     {
         return Task.Run(() =>
         {
@@ -44,11 +55,19 @@ public sealed class ColdDataEngine
                 throw new DirectoryNotFoundException($"目标目录不存在: {root}");
 
             long minBytes = (long)Math.Max(0, options.MinFileSizeMB * 1024.0 * 1024.0);
-            DateTime? cutoffLocal = options.TimeFilterMode switch
+            DateTime? cutoffUtc = options.TimeFilterMode switch
             {
-                TimeFilterMode.OlderThanDays when options.ColdDays > 0 => DateTime.Now.AddDays(-options.ColdDays),
-                TimeFilterMode.BeforeSpecificDate => options.CutoffLocalTime,
+                TimeFilterMode.OlderThanDays when options.ColdDays > 0 => DateTime.UtcNow.AddDays(-options.ColdDays),
+                TimeFilterMode.BeforeSpecificDate => options.CutoffLocalTime.ToUniversalTime(),
                 _ => null
+            };
+
+            var enumOptions = new EnumerationOptions
+            {
+                IgnoreInaccessible = true,
+                RecurseSubdirectories = false,
+                ReturnSpecialDirectories = false,
+                AttributesToSkip = 0
             };
 
             var stack = new Stack<string>();
@@ -64,10 +83,19 @@ public sealed class ColdDataEngine
                 string currentDir = stack.Pop();
                 string extCurrentDir = Win32SafeFile.ToExtendedPath(currentDir);
 
-                string[] files;
+                IEnumerable<ScanEntry> entries;
                 try
                 {
-                    files = Directory.GetFiles(extCurrentDir);
+                    entries = new FileSystemEnumerable<ScanEntry>(
+                        extCurrentDir,
+                        (ref FileSystemEntry e) => new ScanEntry(
+                            e.ToFullPath(),
+                            e.IsDirectory,
+                            e.Attributes,
+                            e.IsDirectory ? 0L : e.Length,
+                            e.LastWriteTimeUtc.UtcDateTime,
+                            e.CreationTimeUtc.UtcDateTime),
+                        enumOptions);
                 }
                 catch (Exception ex)
                 {
@@ -75,99 +103,88 @@ public sealed class ColdDataEngine
                     continue;
                 }
 
-                foreach (string extFilePath in files)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    scannedCount++;
-
-                    string filePath = StripExtendedPrefix(extFilePath);
-                    if (Win32SafeFile.IsTempOrBackupFile(filePath))
-                        continue;
-
-                    FileInfo fi;
-                    FileAttributes attrs;
-                    try
-                    {
-                        fi = new FileInfo(extFilePath);
-                        attrs = fi.Attributes;
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-
-                    if (Win32SafeFile.IsUnsafeOrCloudPlaceholder(attrs, options.SkipCompressed))
-                        continue;
-
-                    if (options.SkipSystemAndHidden &&
-                        ((attrs & FileAttributes.System) != 0 || (attrs & FileAttributes.Hidden) != 0))
-                        continue;
-
-                    if (options.SkipReadOnly && (attrs & FileAttributes.ReadOnly) != 0)
-                        continue;
-
-                    long size = fi.Length;
-                    if (size <= 0 || size < minBytes)
-                        continue;
-
-                    DateTime targetTimeLocal = options.FilterTimeField == TimeFieldType.LastWriteTime
-                        ? fi.LastWriteTime
-                        : fi.CreationTime;
-
-                    if (cutoffLocal.HasValue && targetTimeLocal >= cutoffLocal.Value)
-                        continue;
-
-                    bool alreadyDone = options.SkipAlreadyRefreshed &&
-                                       _progressStore.IsAlreadyRefreshed(filePath, size, fi.LastWriteTimeUtc);
-
-                    string rel = Path.GetRelativePath(root, filePath);
-                    var item = new ColdFileItem
-                    {
-                        FullPath = filePath,
-                        RelativePath = rel,
-                        SizeBytes = size,
-                        OriginalLastWriteUtc = fi.LastWriteTimeUtc,
-                        OriginalCreationUtc = fi.CreationTimeUtc,
-                        DisplayTime = targetTimeLocal,
-                        IsSelected = !alreadyDone,
-                        Status = alreadyDone ? FileRefreshStatus.SkippedAlreadyDone : FileRefreshStatus.Pending,
-                        Message = alreadyDone ? "近期已刷新（断点记录跳过）" : "待刷新"
-                    };
-
-                    results.Add(item);
-                    if (!alreadyDone) matchedBytes += size;
-
-                    if (sw.ElapsedMilliseconds >= 150)
-                    {
-                        onScanProgress?.Invoke(scannedCount, matchedBytes, currentDir);
-                        sw.Restart();
-                    }
-                }
-
                 try
                 {
-                    foreach (string extSubDir in Directory.GetDirectories(extCurrentDir))
+                    foreach (var entry in entries)
                     {
                         ct.ThrowIfCancellationRequested();
-                        string subDir = StripExtendedPrefix(extSubDir);
-                        string dirName = Path.GetFileName(subDir);
-                        if (options.ExcludeCommonSystemDirs && Win32SafeFile.DefaultExcludedDirNames.Contains(dirName))
+
+                        if (entry.IsDirectory)
+                        {
+                            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                                continue;
+
+                            string subDir = StripExtendedPrefix(entry.FullPath);
+                            string dirName = Path.GetFileName(subDir);
+                            if (options.ExcludeCommonSystemDirs && Win32SafeFile.DefaultExcludedDirNames.Contains(dirName))
+                                continue;
+
+                            stack.Push(subDir);
+                            continue;
+                        }
+
+                        scannedCount++;
+                        string filePath = StripExtendedPrefix(entry.FullPath);
+
+                        if (Win32SafeFile.IsTempOrBackupFile(filePath))
+                        {
+                            detectedArtifacts?.Add(filePath);
+                            continue;
+                        }
+
+                        FileAttributes attrs = entry.Attributes;
+                        if (Win32SafeFile.IsUnsafeOrCloudPlaceholder(attrs, options.SkipCompressed))
                             continue;
 
-                        try
+                        if (options.SkipSystemAndHidden &&
+                            ((attrs & FileAttributes.System) != 0 || (attrs & FileAttributes.Hidden) != 0))
+                            continue;
+
+                        if (options.SkipReadOnly && (attrs & FileAttributes.ReadOnly) != 0)
+                            continue;
+
+                        long size = entry.Length;
+                        if (size <= 0 || size < minBytes)
+                            continue;
+
+                        DateTime targetTimeUtc = options.FilterTimeField == TimeFieldType.LastWriteTime
+                            ? entry.LastWriteUtc
+                            : entry.CreationUtc;
+
+                        if (cutoffUtc.HasValue && targetTimeUtc >= cutoffUtc.Value)
+                            continue;
+
+                        bool alreadyDone = options.SkipAlreadyRefreshed &&
+                                           _progressStore.IsAlreadyRefreshed(filePath, size, entry.LastWriteUtc);
+
+                        string rel = Path.GetRelativePath(root, filePath);
+                        var item = new ColdFileItem
                         {
-                            var dirAttrs = File.GetAttributes(extSubDir);
-                            if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
-                                continue;
-                            stack.Push(subDir);
-                        }
-                        catch
+                            FullPath = filePath,
+                            RelativePath = rel,
+                            SizeBytes = size,
+                            OriginalLastWriteUtc = entry.LastWriteUtc,
+                            OriginalCreationUtc = entry.CreationUtc,
+                            DisplayTime = targetTimeUtc.ToLocalTime(),
+                            IsSelected = !alreadyDone,
+                            Status = alreadyDone ? FileRefreshStatus.SkippedAlreadyDone : FileRefreshStatus.Pending,
+                            Message = alreadyDone ? "近期已刷新（断点记录跳过）" : "待刷新"
+                        };
+
+                        results.Add(item);
+                        if (!alreadyDone) matchedBytes += size;
+
+                        if (sw.ElapsedMilliseconds >= 150)
                         {
-                            // 跳过无权限子目录
+                            onScanProgress?.Invoke(scannedCount, matchedBytes, currentDir);
+                            sw.Restart();
                         }
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    log?.Invoke($"[跳过无权限目录] {currentDir} ({ex.Message})");
+                }
             }
 
             onScanProgress?.Invoke(scannedCount, matchedBytes, "扫描完成");
@@ -474,7 +491,7 @@ public sealed class ColdDataEngine
     }
 
     /// <summary>
-    /// 执行冷数据刷新：获取卷级互斥锁 → 防休眠 → 清理/恢复残留 → 按并发度安全原子刷新（带掉盘熔断）。
+    /// 执行冷数据刷新：获取卷级互斥锁 → 防休眠 → 精准自检残留（复用扫描记录实现 0 秒启动）→ 按并发度安全原子刷新（带全局温控冷却与掉盘熔断）。
     /// </summary>
     public async Task RefreshAsync(
         IList<ColdFileItem> items,
@@ -482,7 +499,8 @@ public sealed class ColdDataEngine
         ManualResetEventSlim pauseEvent,
         Action<ProgressSnapshot>? onProgress = null,
         Action<string>? log = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyCollection<string>? preScannedArtifacts = null)
     {
         using var volumeLock = Win32SafeFile.AcquireVolumeLock(options.TargetDirectory);
         using var sleepGuard = Win32SafeFile.PreventSystemSleep();
@@ -492,13 +510,15 @@ public sealed class ColdDataEngine
         bool effectiveIgnoreAcl = options.IgnoreAclAndMergeErrors || !volInfo.IsNtfs;
         log?.Invoke($"[存储检测] 目标卷：{volInfo.RootPath} ({volInfo.SummaryText}) | 直读绕过缓存={(options.UseNoBufferingDirectRead ? "开启" : "关闭")} | 严格保留ACL={(effectiveIgnoreAcl ? "关闭" : "开启")}");
 
-        // 启动前先执行一次残留恢复与清理（已持有卷锁，不再重复加锁；并尊重系统目录排除）
-        var recovery = RecoveryManager.RecoverAndClean(
-            options.TargetDirectory,
-            log,
-            ct,
-            excludeCommonSystemDirs: options.ExcludeCommonSystemDirs,
-            acquireVolumeLock: false);
+        // 若扫描阶段已顺手收集残留文件，则直接精准恢复/清理（百万文件盘 0 秒启动！）；否则执行全目录恢复扫描
+        RecoveryReport recovery = preScannedArtifacts is not null
+            ? RecoveryManager.RecoverSpecificFiles(preScannedArtifacts, log, ct)
+            : RecoveryManager.RecoverAndClean(
+                options.TargetDirectory,
+                log,
+                ct,
+                excludeCommonSystemDirs: options.ExcludeCommonSystemDirs,
+                acquireVolumeLock: false);
 
         if (recovery.RestoredBackups > 0 || recovery.DeletedTempFiles > 0 ||
             recovery.DeletedBackupFiles > 0 || recovery.PreservedSuspiciousBackups > 0)
@@ -522,6 +542,7 @@ public sealed class ColdDataEngine
             : 0;
         long bytesSinceCooldown = 0;
         var cooldownLock = new object();
+        using var cooldownGate = new ManualResetEventSlim(true);
 
         int concurrency = Math.Clamp(options.MaxConcurrency, 1, 4);
 
@@ -602,25 +623,38 @@ public sealed class ColdDataEngine
             {
                 token.ThrowIfCancellationRequested();
                 pauseEvent.Wait(token);
+                cooldownGate.Wait(token);
 
-                // 若开启了批间温控冷却（保护 SSD SLC Cache 与 NAND 温度）
+                // 若开启了批间温控冷却（多并发下通过 cooldownGate 同步暂停全部工作线程，真正释放 SLC 缓存与降温）
                 if (cooldownThresholdBytes > 0 && options.CooldownSeconds > 0)
                 {
-                    bool shouldCooldown = false;
+                    bool triggerCooldown = false;
                     lock (cooldownLock)
                     {
-                        if (bytesSinceCooldown >= cooldownThresholdBytes)
+                        if (bytesSinceCooldown >= cooldownThresholdBytes && cooldownGate.IsSet)
                         {
                             bytesSinceCooldown = 0;
-                            shouldCooldown = true;
+                            cooldownGate.Reset();
+                            triggerCooldown = true;
                         }
                     }
 
-                    if (shouldCooldown)
+                    if (triggerCooldown)
                     {
-                        log?.Invoke($"[温控冷却] 已连续写入 {options.CooldownAfterGB:F1} GB，暂停 {options.CooldownSeconds} 秒以释放 SLC 缓存并降温...");
-                        UpdateAndEmitProgress(fileName: $"SSD 冷却中 ({options.CooldownSeconds}s)...", speedMBps: 0, force: true);
-                        await Task.Delay(TimeSpan.FromSeconds(options.CooldownSeconds), token).ConfigureAwait(false);
+                        try
+                        {
+                            log?.Invoke($"[温控冷却] 已连续写入 {options.CooldownAfterGB:F1} GB，全体工作线程暂停 {options.CooldownSeconds} 秒以释放 SLC 缓存并降温...");
+                            UpdateAndEmitProgress(fileName: $"SSD 温控冷却中 ({options.CooldownSeconds}s)...", speedMBps: 0, force: true);
+                            await Task.Delay(TimeSpan.FromSeconds(options.CooldownSeconds), token).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            cooldownGate.Set();
+                        }
+                    }
+                    else
+                    {
+                        cooldownGate.Wait(token);
                     }
                 }
 
@@ -730,8 +764,10 @@ public sealed class ColdDataEngine
         bool clearedReadOnly = false;
         FileAttributes origAttrs = FileAttributes.Normal;
 
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+        byte[] bufferA = ArrayPool<byte>.Shared.Rent(BufferSize);
+        byte[] bufferB = ArrayPool<byte>.Shared.Rent(BufferSize);
         byte[]? probeCache = null;
+        Task? copyHashTask = null;
 
         try
         {
@@ -963,26 +999,63 @@ public sealed class ColdDataEngine
                         probeCache = null;
                     }
 
-                    int read;
-                    while ((read = srcStream.Read(buffer, 0, buffer.Length)) > 0)
+                    // 双缓冲 Ping-Pong 流水线：写入当前块到盘与后台只读算源哈希并行，下一轮读入另一块独立缓冲，严格保序且零竞争
+                    byte[] activeBuf = bufferA;
+                    byte[] standbyBuf = bufferB;
+                    int maxChunk = Math.Min(BufferSize, Math.Min(bufferA.Length, bufferB.Length));
+
+                    try
                     {
-                        if (!pauseEvent.IsSet)
+                        int read;
+                        while ((read = srcStream.Read(activeBuf, 0, maxChunk)) > 0)
                         {
-                            copySw.Stop();
-                            pauseEvent.Wait(ct);
-                            copySw.Start();
+                            if (!pauseEvent.IsSet)
+                            {
+                                copySw.Stop();
+                                pauseEvent.Wait(ct);
+                                copySw.Start();
+                            }
+                            ct.ThrowIfCancellationRequested();
+
+                            // 确保上一块源哈希已算完（严格保序 + 保证 standbyBuf 下一轮可安全覆写）
+                            if (copyHashTask is not null)
+                            {
+                                copyHashTask.GetAwaiter().GetResult();
+                                copyHashTask = null;
+                            }
+
+                            byte[] hashBuf = activeBuf;
+                            int hashLen = read;
+                            copyHashTask = Task.Run(() => UpdateHash(sha256, crc32, xxh64, hashBuf.AsSpan(0, hashLen)));
+
+                            // 主线程同时只读 activeBuf 写入磁盘，与后台只读算哈希零竞争
+                            dstStream.Write(activeBuf, 0, read);
+                            totalCopied += read;
+
+                            ThrottleIfNeeded(totalCopied, maxBytesPerSec, copySw, pauseEvent, ct);
+
+                            double sec = Math.Max(copySw.Elapsed.TotalSeconds, 0.001);
+                            double speed = (totalCopied / (1024.0 * 1024.0)) / sec;
+                            onBytesProgress?.Invoke(read, origLength > 0 ? totalCopied * 100.0 / origLength : 100.0, speed);
+
+                            (activeBuf, standbyBuf) = (standbyBuf, activeBuf);
                         }
-                        ct.ThrowIfCancellationRequested();
 
-                        dstStream.Write(buffer, 0, read);
-                        UpdateHash(sha256, crc32, xxh64, buffer.AsSpan(0, read));
-                        totalCopied += read;
-
-                        ThrottleIfNeeded(totalCopied, maxBytesPerSec, copySw, pauseEvent, ct);
-
-                        double sec = Math.Max(copySw.Elapsed.TotalSeconds, 0.001);
-                        double speed = (totalCopied / (1024.0 * 1024.0)) / sec;
-                        onBytesProgress?.Invoke(read, origLength > 0 ? totalCopied * 100.0 / origLength : 100.0, speed);
+                        // 合流等待最后一块源哈希彻底完成（并传播任何异常）
+                        if (copyHashTask is not null)
+                        {
+                            copyHashTask.GetAwaiter().GetResult();
+                            copyHashTask = null;
+                        }
+                    }
+                    finally
+                    {
+                        // 安全铁律：必须在 sha256 Dispose 及 ArrayPool Return 之前确保后台哈希任务 100% 退出！
+                        if (copyHashTask is not null)
+                        {
+                            try { copyHashTask.GetAwaiter().GetResult(); } catch { }
+                            copyHashTask = null;
+                        }
                     }
 
                     // 强制刷入物理硬盘（FlushFileBuffers），确保所有数据离开页缓存落盘到 SSD
@@ -1179,10 +1252,16 @@ public sealed class ColdDataEngine
         }
         finally
         {
+            // 安全铁律：必须先等待后台哈希任务 100% 退出，才允许归还 ArrayPool 缓冲！
+            if (copyHashTask is not null)
+            {
+                try { copyHashTask.GetAwaiter().GetResult(); } catch { }
+            }
             ReleaseDiskSpace(reservedDrive, reservedBytes);
             if (probeCache is not null)
                 ArrayPool<byte>.Shared.Return(probeCache);
-            ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(bufferA);
+            ArrayPool<byte>.Shared.Return(bufferB);
         }
     }
 
@@ -1312,7 +1391,7 @@ public sealed class ColdDataEngine
         }
     }
 
-    private static (string Hash, long BytesRead, bool UsedNoBuffering) ComputeFileHashDirect(
+    private static unsafe (string Hash, long BytesRead, bool UsedNoBuffering) ComputeFileHashDirect(
         string filePath,
         HashAlgorithmType algo,
         bool preferNoBuffering,
@@ -1323,18 +1402,15 @@ public sealed class ColdDataEngine
         var crc32 = algo == HashAlgorithmType.Crc32 ? new FastCrc32() : null;
         var xxh64 = algo == HashAlgorithmType.XxHash64 ? new FastXxHash64() : null;
 
-        long bytesRead = Win32SafeFile.ReadDirectFromDisk(
+        long bytesRead = Win32SafeFile.ReadDirectFromDiskPipelined(
             filePath,
             BufferSize,
-            chunk =>
-            {
-                pauseEvent.Wait(ct);
-                UpdateHash(sha256, crc32, xxh64, chunk);
-                return true;
-            },
-            preferNoBuffering,
-            out bool usedNoBuffering,
-            ct);
+            onUnmanagedChunk: (ptr, len) => UpdateHash(sha256, crc32, xxh64, new ReadOnlySpan<byte>((void*)ptr, len)),
+            onManagedFallbackChunk: (buf, len) => UpdateHash(sha256, crc32, xxh64, buf.AsSpan(0, len)),
+            preferNoBuffering: preferNoBuffering,
+            usedNoBuffering: out bool usedNoBuffering,
+            ct: ct,
+            beforeNextRead: () => pauseEvent.Wait(ct));
 
         return (FinalizeHash(sha256, crc32, xxh64), bytesRead, usedNoBuffering);
     }
